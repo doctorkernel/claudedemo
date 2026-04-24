@@ -13,7 +13,7 @@ import time
 from typing import Any, Callable
 
 import websockets
-from websockets.client import WebSocketClientProtocol
+from websockets.asyncio.client import ClientConnection, connect as ws_connect
 
 from ..auth import init_auth_creds, BufferJSON
 from ..binary import encode_binary_node, decode_binary_node, BinaryNode
@@ -45,7 +45,7 @@ class WASocket:
         self.ev = BaileysEventEmitter()
         self.auth_state: dict = config.get("auth") or {"creds": init_auth_creds(), "keys": None}
 
-        self._ws: WebSocketClientProtocol | None = None
+        self._ws: ClientConnection | None = None
         self._noise: NoiseHandler | None = None
         self._connection_state = ConnectionState()
         self._end_task: asyncio.Task | None = None
@@ -74,23 +74,15 @@ class WASocket:
         self._noise = NoiseHandler(noise_key, routing_info=routing_info)
 
         url = self.config.get("wa_web_socket_url", WA_WEB_SOCKET_URL)
-        headers = {
-            "Origin": "https://web.whatsapp.com",
-            "Host": "web.whatsapp.com",
-            "Sec-WebSocket-Protocol": "chat",
-            "User-Agent": (
-                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-            ),
-        }
 
         logger.info("Connecting to %s", url)
         try:
-            self._ws = await websockets.connect(
+            self._ws = await ws_connect(
                 url,
-                additional_headers=headers,
-                ping_interval=None,
-                close_timeout=5,
+                origin="https://web.whatsapp.com",
+                compression=None,      # WhatsApp doesn't use permessage-deflate
+                ping_interval=None,    # We handle keep-alive ourselves
+                open_timeout=self.config.get("connect_timeout_ms", CONNECT_TIMEOUT_MS) / 1000.0,
             )
         except Exception as e:
             logger.error("WebSocket connect failed: %s", e)
@@ -109,8 +101,13 @@ class WASocket:
         self._closed = True
         if self._keep_alive_task:
             self._keep_alive_task.cancel()
+        if self._end_task:
+            self._end_task.cancel()
         if self._ws:
-            await self._ws.close()
+            try:
+                await self._ws.close()
+            except Exception:
+                pass
         for fut in self._wait_for_connection_update:
             if not fut.done():
                 fut.set_result(None)
@@ -179,12 +176,12 @@ class WASocket:
                     await self._noise.decode_frame(raw, self._on_frame)
                 elif isinstance(raw, str):
                     logger.debug("Received text frame: %s", raw[:200])
-        except websockets.ConnectionClosed as e:
-            logger.info("WebSocket closed: %s", e)
-            await self._handle_disconnect({"code": e.code, "reason": str(e.reason)})
+        except asyncio.CancelledError:
+            pass
         except Exception as e:
-            logger.exception("Error in recv loop")
-            await self._handle_disconnect({"error": e})
+            if not self._closed:
+                logger.info("WebSocket closed: %s", e)
+                await self._handle_disconnect({"error": str(e)})
 
     async def _on_frame(self, frame: bytes | BinaryNode):
         """Handle a decrypted frame from the Noise layer."""
@@ -599,8 +596,11 @@ class WASocket:
 
     async def _raw_send(self, data: bytes):
         async with self._send_lock:
-            if self._ws and not self._ws.closed:
-                await self._ws.send(data)
+            if self._ws:
+                try:
+                    await self._ws.send(data)
+                except Exception as e:
+                    logger.debug("Send failed: %s", e)
 
     async def query(
         self,
@@ -635,7 +635,7 @@ class WASocket:
         interval = self.config.get("keep_alive_interval_ms", KEEP_ALIVE_INTERVAL_MS) / 1000.0
         while not self._closed:
             await asyncio.sleep(interval)
-            if self._ws and not self._ws.closed:
+            if self._ws:
                 elapsed = time.monotonic() - self._last_date_time
                 if elapsed > interval + 5:
                     logger.warning("Keep-alive: no data for %.1fs, disconnecting", elapsed)

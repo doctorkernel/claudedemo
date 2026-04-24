@@ -46,13 +46,23 @@ class BaileysEventEmitter:
         self._listeners: dict[str, list[Callable]] = defaultdict(list)
         self._once_listeners: dict[str, list[Callable]] = defaultdict(list)
 
-    def on(self, event: str, listener: Callable) -> Callable:
-        """Register a persistent listener."""
+    def on(self, event: str, listener: Callable = None):
+        """Register a persistent listener. Works as a direct call or decorator."""
+        if listener is None:
+            def decorator(fn: Callable) -> Callable:
+                self._listeners[event].append(fn)
+                return fn
+            return decorator
         self._listeners[event].append(listener)
         return listener
 
-    def once(self, event: str, listener: Callable) -> Callable:
-        """Register a one-time listener."""
+    def once(self, event: str, listener: Callable = None):
+        """Register a one-time listener. Works as a direct call or decorator."""
+        if listener is None:
+            def decorator(fn: Callable) -> Callable:
+                self._once_listeners[event].append(fn)
+                return fn
+            return decorator
         self._once_listeners[event].append(listener)
         return listener
 
