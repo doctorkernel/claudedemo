@@ -117,51 +117,12 @@ class WASocket:
     # ------------------------------------------------------------------
 
     async def _start_handshake(self):
-        """Send the initial Noise handshake hello frame."""
-        creds = self.auth_state["creds"]
-        noise = self._noise
-
-        hello_payload = self._build_hello_payload()
-        hello_bytes = self._encode_proto_handshake(hello_payload)
-        frame = noise.encode_frame(hello_bytes)
+        """Send the initial Noise handshake ClientHello frame."""
+        from ..proto import encode_client_hello
+        hello_bytes = encode_client_hello(self._noise._key_pair.public)
+        frame = self._noise.encode_frame(hello_bytes)
         await self._raw_send(frame)
-        logger.debug("Sent handshake hello (%d bytes)", len(frame))
-
-    def _build_hello_payload(self) -> dict:
-        """Build ClientHello protobuf dict."""
-        creds = self.auth_state["creds"]
-        noise = self._noise
-        return {
-            "clientHello": {
-                "ephemeral": noise._key_pair.public,
-            }
-        }
-
-    def _encode_proto_handshake(self, msg: dict) -> bytes:
-        """Encode HandshakeMessage to bytes (simplified proto encoding)."""
-        # Real implementation would use protobuf; here we JSON-encode as fallback
-        # for structure; actual binary is handled by noise layer
-        client_hello = msg.get("clientHello", {})
-        ephemeral = client_hello.get("ephemeral", b"")
-        # Proto: field 1 (clientHello), field 1 (ephemeral bytes)
-        def encode_varint(n: int) -> bytes:
-            result = bytearray()
-            while True:
-                towrite = n & 0x7F
-                n >>= 7
-                if n:
-                    result.append(towrite | 0x80)
-                else:
-                    result.append(towrite)
-                    break
-            return bytes(result)
-
-        def encode_len_delim(field_num: int, data: bytes) -> bytes:
-            tag = (field_num << 3) | 2
-            return encode_varint(tag) + encode_varint(len(data)) + data
-
-        inner = encode_len_delim(1, ephemeral)
-        return encode_len_delim(1, inner)
+        logger.debug("Sent ClientHello (%d bytes)", len(frame))
 
     # ------------------------------------------------------------------
     # Frame & message handling
@@ -194,197 +155,35 @@ class WASocket:
 
     async def _process_server_hello(self, data: bytes):
         """Parse ServerHello and complete the Noise handshake."""
+        from ..proto import decode_server_hello, encode_client_finish, \
+            encode_registration_payload, encode_login_payload
         try:
-            server_hello = self._decode_server_hello(data)
+            server_hello = decode_server_hello(data)
+            if not server_hello.get("ephemeral"):
+                raise ValueError(f"Missing ephemeral in ServerHello ({len(data)} bytes)")
         except Exception as e:
-            logger.error("Failed to decode server hello: %s", e)
-            await self.close({"error": e})
+            logger.error("Failed to decode ServerHello: %s", e)
+            await self.close({"error": str(e)})
             return
 
         noise = self._noise
-        enc_key = noise.process_handshake(server_hello)
-        await noise.finish_init()
+        enc_static = noise.process_handshake(server_hello)
 
-        # Send ClientFinish
-        client_finish = self._build_client_finish(enc_key)
-        finish_bytes = self._encode_client_finish(client_finish)
+        creds = self.auth_state["creds"]
+        registered = creds.get("registered", False)
+        if registered:
+            client_payload = encode_login_payload(creds, self.config)
+        else:
+            client_payload = encode_registration_payload(creds, self.config)
+
+        enc_payload = noise.encrypt(client_payload)
+        finish_bytes = encode_client_finish(enc_static, enc_payload)
         frame = noise.encode_frame(finish_bytes)
         await self._raw_send(frame)
+        logger.debug("Sent ClientFinish (%d bytes)", len(frame))
 
-        # Now send login/registration
-        await self._send_connect_node()
+        await noise.finish_init()
 
-    def _decode_server_hello(self, data: bytes) -> dict:
-        """Decode HandshakeMessage.serverHello from proto bytes."""
-        # Parse proto: field 2 = serverHello, fields 1,2,3 = ephemeral/static/payload
-        def read_varint(buf: bytes, pos: int) -> tuple[int, int]:
-            result = 0
-            shift = 0
-            while True:
-                b = buf[pos]
-                pos += 1
-                result |= (b & 0x7F) << shift
-                if not (b & 0x80):
-                    break
-                shift += 7
-            return result, pos
-
-        def read_field(buf: bytes, pos: int) -> tuple[int, int, bytes]:
-            tag, pos = read_varint(buf, pos)
-            field_num = tag >> 3
-            wire_type = tag & 0x07
-            if wire_type == 2:
-                length, pos = read_varint(buf, pos)
-                value = buf[pos:pos + length]
-                pos += length
-                return field_num, pos, value
-            return field_num, pos, b""
-
-        # Outer: field 2 = serverHello
-        pos = 0
-        server_hello_bytes = b""
-        while pos < len(data):
-            fn, pos, val = read_field(data, pos)
-            if fn == 2:
-                server_hello_bytes = val
-                break
-
-        result = {}
-        pos = 0
-        while pos < len(server_hello_bytes):
-            fn, pos, val = read_field(server_hello_bytes, pos)
-            if fn == 1:
-                result["ephemeral"] = val
-            elif fn == 2:
-                result["static"] = val
-            elif fn == 3:
-                result["payload"] = val
-
-        return result
-
-    def _build_client_finish(self, enc_key: bytes) -> dict:
-        creds = self.auth_state["creds"]
-        registered = creds.get("registered", False)
-
-        if registered:
-            payload = self._build_login_payload(creds)
-        else:
-            payload = self._build_registration_payload(creds)
-
-        return {
-            "clientFinish": {
-                "static": enc_key,
-                "payload": self._noise.encrypt(payload),
-            }
-        }
-
-    def _encode_client_finish(self, msg: dict) -> bytes:
-        """Encode ClientFinish HandshakeMessage to proto bytes."""
-        def encode_varint(n: int) -> bytes:
-            result = bytearray()
-            while True:
-                towrite = n & 0x7F
-                n >>= 7
-                if n:
-                    result.append(towrite | 0x80)
-                else:
-                    result.append(towrite)
-                    break
-            return bytes(result)
-
-        def encode_len_delim(field_num: int, data: bytes) -> bytes:
-            tag = (field_num << 3) | 2
-            return encode_varint(tag) + encode_varint(len(data)) + data
-
-        cf = msg.get("clientFinish", {})
-        inner = b""
-        if "static" in cf:
-            inner += encode_len_delim(1, cf["static"])
-        if "payload" in cf:
-            inner += encode_len_delim(3, cf["payload"])
-        return encode_len_delim(3, inner)
-
-    def _build_login_payload(self, creds: dict) -> bytes:
-        """Build ClientPayload for existing session (login)."""
-        # Minimal serialization of ClientPayload proto
-        def _varint(n: int) -> bytes:
-            r = bytearray()
-            while True:
-                t = n & 0x7F; n >>= 7
-                r.append(t | (0x80 if n else 0))
-                if not n: break
-            return bytes(r)
-        def _field(num: int, data: bytes) -> bytes:
-            return _varint((num << 3) | 2) + _varint(len(data)) + data
-        def _bool_field(num: int, val: bool) -> bytes:
-            return _varint((num << 3) | 0) + _varint(1 if val else 0)
-        def _uint32_field(num: int, val: int) -> bytes:
-            return _varint((num << 3) | 0) + _varint(val)
-
-        version = WA_VERSION
-        user_agent = (
-            _uint32_field(1, 2)  # platform: WEB
-            + _field(3, f"{version[0]}.{version[1]}.{version[2]}".encode())
-            + _field(6, DEFAULT_BROWSER[0].encode())
-            + _uint32_field(9, version[1])
-            + _uint32_field(10, version[2])
-        )
-        web_info = _uint32_field(1, 0)  # webSubPlatform: WEB_BROWSER
-
-        identity_key = creds.get("signedIdentityKey", {})
-        account = creds.get("account", {}) or {}
-
-        payload = (
-            _field(5, creds.get("deviceId", "").encode())
-            + _field(6, user_agent)
-            + _field(9, web_info)
-            + _field(18, base64.b64decode(creds.get("advSecretKey", "")) if creds.get("advSecretKey") else b"")
-            + _bool_field(22, False)  # not passive
-            + _uint32_field(38, int(time.time()))
-        )
-        return payload
-
-    def _build_registration_payload(self, creds: dict) -> bytes:
-        """Build ClientPayload for new device registration."""
-        return self._build_login_payload(creds)
-
-    async def _send_connect_node(self):
-        """Send the XML connect stanza after the Noise handshake."""
-        creds = self.auth_state["creds"]
-        registered = creds.get("registered", False)
-
-        if registered:
-            node = self._build_login_node(creds)
-        else:
-            node = self._build_stream_start_node(creds)
-
-        await self.send_node(node)
-
-    def _build_stream_start_node(self, creds: dict) -> BinaryNode:
-        version = WA_VERSION
-        browser = DEFAULT_BROWSER
-        return {
-            "tag": "stream:stream",
-            "attrs": {
-                "to": "s.whatsapp.net",
-                "xmlns:stream": "https://schemas.xmlsoap.org/ws/2003/05/stream/",
-                "xmlns": "urn:ietf:params:xml:ns:xmpp-streams",
-                "version": "1.0",
-            },
-            "content": None,
-        }
-
-    def _build_login_node(self, creds: dict) -> BinaryNode:
-        return {
-            "tag": "iq",
-            "attrs": {
-                "to": "s.whatsapp.net",
-                "type": "set",
-                "xmlns": "urn:xmpp:whatsapp:push",
-                "id": generate_uuid()[:8],
-            },
-            "content": None,
-        }
 
     async def _process_binary_node(self, node: BinaryNode):
         """Route a decoded BinaryNode to the appropriate handler."""

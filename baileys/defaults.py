@@ -12,7 +12,9 @@ DEFAULT_BROWSER = ("Ubuntu", "Chrome", "20.0.04")
 WA_WEB_SOCKET_URL = "wss://web.whatsapp.com/ws/chat"
 
 NOISE_MODE = "Noise_XX_25519_AESGCM_SHA256\x00\x00\x00\x00"
-NOISE_HEADER = bytes([6, 0, 0, 6, 3])  # WA binary protocol intro header
+# b"WA\x06\x03"  — 'W'=87, 'A'=65, protocol version=6, dict version=3
+NOISE_WA_HEADER = bytes([87, 65, 6, 3])
+NOISE_HEADER = NOISE_WA_HEADER   # alias kept for compatibility
 WA_DICT_VERSION = 3
 
 KEY_BUNDLE_TYPE = bytes([5])  # version prefix for Curve25519 public keys

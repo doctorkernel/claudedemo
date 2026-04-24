@@ -84,7 +84,7 @@ class NoiseHandler:
     """
 
     NOISE_MODE = b"Noise_XX_25519_AESGCM_SHA256\x00\x00\x00\x00"
-    NOISE_HEADER = bytes([6, 0, 0, 6, 3])  # WA protocol header
+    NOISE_HEADER = bytes([87, 65, 6, 3])  # b"WA\x06\x03"
 
     def __init__(self, key_pair: KeyPair, routing_info: bytes | None = None):
         self._key_pair = key_pair
